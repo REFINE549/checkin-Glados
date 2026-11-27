@@ -1,4 +1,3 @@
-
 import { createHash } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { sendServerChan } from './notifier.js'
@@ -45,6 +44,30 @@ function isAuthDenied(error) {
       String(error?.message || '')
     )
   )
+}
+
+function isCloudflareBlocked(errorOrMessage) {
+  const text =
+    typeof errorOrMessage === 'string'
+      ? errorOrMessage
+      : String(errorOrMessage?.message || '')
+
+  return /cloudflare|turnstile|verification failed/i.test(text)
+}
+
+function formatNumeric(value) {
+  if (value === null || value === undefined || value === '') {
+    return '未获取'
+  }
+
+  const num = Number(value)
+  if (Number.isFinite(num)) {
+    return Number.isInteger(num)
+      ? String(num)
+      : String(Number(num.toFixed(2)))
+  }
+
+  return String(value)
 }
 
 // -------------------- 签到结果识别 --------------------
@@ -179,7 +202,6 @@ class GladosClient {
   // --------------------
 
   async checkinOnce() {
-
     // Railgun：使用旧版直接签到协议
     if (this.domain === 'railgun.info') {
       console.log(
@@ -197,7 +219,11 @@ class GladosClient {
       })
     }
 
-    // GLaDOS：新版 Challenge 认证协议
+    // GLaDOS：核对/签到请求（本地已签时会直接返回已签到状态）
+    console.log(
+      '[glados.cloud] Verify local check-in via challenge protocol'
+    )
+
     const challenge = await this.request(
       '/api/user/checkin/challenge',
       { method: 'GET' }
@@ -258,14 +284,12 @@ class GladosClient {
 
   async checkin() {
     let lastError
+    const maxAttempts =
+      this.domain === 'glados.cloud' ? 1 : CONFIG.maxAttempts
 
-    for (
-      let attempt = 1;
-      attempt <= CONFIG.maxAttempts;
-      attempt++
-    ) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       console.log(
-        `[${this.domain}] Check-in ${attempt}/${CONFIG.maxAttempts}`
+        `[${this.domain}] Check-in ${attempt}/${maxAttempts}`
       )
 
       try {
@@ -276,32 +300,54 @@ class GladosClient {
           return {
             success: true,
             alreadyChecked: status.alreadyChecked,
+            needsLocalCheckin: false,
             message: result.message || 'Check-in completed',
           }
         }
 
-        lastError = new RequestError(
-          result.message || `Check-in failed (code=${result.code})`,
-          null,
-          true
-        )
+        const msg =
+          result.message || `Check-in failed (code=${result.code})`
 
+        // 遇到 Cloudflare 拦截：说明本地尚未完成签到，直接结束，不再无效重试
+        if (
+          this.domain === 'glados.cloud' &&
+          isCloudflareBlocked(msg)
+        ) {
+          console.log(
+            `[${this.domain}] Cloudflare verification required; skipping retries`
+          )
+          return {
+            success: false,
+            alreadyChecked: false,
+            needsLocalCheckin: true,
+            message: msg,
+          }
+        }
+
+        lastError = new RequestError(msg, null, true)
       } catch (error) {
         lastError = error
 
-        console.log(
-          `[${this.domain}] ${safeError(error)}`
-        )
+        console.log(`[${this.domain}] ${safeError(error)}`)
 
         if (
-          isAuthDenied(error) ||
-          error.retryable === false
+          this.domain === 'glados.cloud' &&
+          isCloudflareBlocked(error)
         ) {
+          return {
+            success: false,
+            alreadyChecked: false,
+            needsLocalCheckin: true,
+            message: safeError(error),
+          }
+        }
+
+        if (isAuthDenied(error) || error.retryable === false) {
           break
         }
       }
 
-      if (attempt < CONFIG.maxAttempts) {
+      if (attempt < maxAttempts) {
         console.log(
           `[${this.domain}] Retry in ${CONFIG.retryDelayMs / 1000}s`
         )
@@ -313,6 +359,7 @@ class GladosClient {
     return {
       success: false,
       alreadyChecked: false,
+      needsLocalCheckin: false,
       message: safeError(lastError || new Error('Check-in failed')),
     }
   }
@@ -331,7 +378,7 @@ class GladosClient {
     }
 
     this.email = result.data.email || '未获取'
-    this.leftDays = result.data.leftDays ?? '未获取'
+    this.leftDays = formatNumeric(result.data.leftDays)
   }
 
   // --------------------
@@ -347,7 +394,7 @@ class GladosClient {
       throw new RequestError('Points query failed')
     }
 
-    this.points = result.points
+    this.points = formatNumeric(result.points)
 
     const history = Array.isArray(result.history)
       ? result.history
@@ -369,9 +416,7 @@ class GladosClient {
 function getAccounts() {
   const accounts = []
 
-  const gladosCookies = String(
-    process.env.GLADOS || ''
-  )
+  const gladosCookies = String(process.env.GLADOS || '')
     .split('\n')
     .map((item) => item.trim())
     .filter(Boolean)
@@ -385,9 +430,7 @@ function getAccounts() {
     })
   }
 
-  const railgunCookies = String(
-    process.env.RAILGUN || ''
-  )
+  const railgunCookies = String(process.env.RAILGUN || '')
     .split('\n')
     .map((item) => item.trim())
     .filter(Boolean)
@@ -414,6 +457,7 @@ async function runAccount(account, index) {
     domain: account.domain,
     success: false,
     alreadyChecked: false,
+    needsLocalCheckin: false,
     message: '',
     email: '未获取',
     points: '未获取',
@@ -426,22 +470,23 @@ async function runAccount(account, index) {
 
   result.success = checkinResult.success
   result.alreadyChecked = checkinResult.alreadyChecked
+  result.needsLocalCheckin = Boolean(
+    checkinResult.needsLocalCheckin
+  )
   result.message = checkinResult.message
 
-  // 签到成功或今日已经签到，都查询账户状态
-  if (result.success) {
+  // 签到成功、今日已签，或仅待本地补签时，均查询状态与积分（顺带确认 Cookie 有效）
+  if (result.success || result.needsLocalCheckin) {
     try {
       await client.getStatus()
     } catch (error) {
-      result.detailError +=
-        `状态查询失败：${safeError(error)}；`
+      result.detailError += `状态查询失败：${safeError(error)}；`
     }
 
     try {
       await client.getPoints()
     } catch (error) {
-      result.detailError +=
-        `积分查询失败：${safeError(error)}；`
+      result.detailError += `积分查询失败：${safeError(error)}；`
     }
   }
 
@@ -450,10 +495,14 @@ async function runAccount(account, index) {
   result.pointsChange = client.pointsChange
   result.leftDays = client.leftDays
 
+  const statusTag = result.success
+    ? 'SUCCESS'
+    : result.needsLocalCheckin
+      ? 'PENDING_LOCAL'
+      : 'FAILED'
+
   console.log(
-    `[${account.domain}] Account ${index}: ${
-      result.success ? 'SUCCESS' : 'FAILED'
-    }`
+    `[${account.domain}] Account ${index}: ${statusTag}`
   )
 
   console.log(`签到结果：${result.message}`)
@@ -465,22 +514,55 @@ async function runAccount(account, index) {
 
 // -------------------- 汇总报告 --------------------
 
+function getStatusLabel(item) {
+  if (item.success) {
+    if (item.alreadyChecked) {
+      return item.domain === 'glados.cloud'
+        ? '今日已签到（本地核对通过）'
+        : '今日已签到'
+    }
+    return '成功'
+  }
+
+  if (item.needsLocalCheckin) {
+    return '待本地补签（未通过 Cloudflare 验证）'
+  }
+
+  return '失败'
+}
+
 function buildReport(results) {
   const successCount = results.filter(
     (item) => item.success
+  ).length
+  const pendingLocalCount = results.filter(
+    (item) => item.needsLocalCheckin
+  ).length
+  const realFailCount = results.filter(
+    (item) => !item.success && !item.needsLocalCheckin
   ).length
 
   const total = results.length
   const allSuccess = successCount === total
 
-  const title = allSuccess
-    ? `GLaDOS签到成功 ${successCount}/${total}`
-    : `GLaDOS签到异常 ${successCount}/${total}`
+  let title
+  let summaryText
+
+  if (allSuccess) {
+    title = `GLaDOS签到核对成功 ${successCount}/${total}`
+    summaryText = '全部成功'
+  } else if (realFailCount === 0 && pendingLocalCount > 0) {
+    title = `GLaDOS待本地补签 ${successCount}/${total}`
+    summaryText = `有 ${pendingLocalCount} 个账号需本地补签`
+  } else {
+    title = `GLaDOS签到异常 ${successCount}/${total}`
+    summaryText = '存在失败'
+  }
 
   const lines = [
-    '## GLaDOS 自动签到报告',
+    '## GLaDOS 自动签到与核对报告',
     '',
-    `**运行结果：** ${allSuccess ? '全部成功' : '存在失败'}`,
+    `**运行结果：** ${summaryText}`,
     `**成功账号：** ${successCount}/${total}`,
     '',
   ]
@@ -489,12 +571,18 @@ function buildReport(results) {
     lines.push(
       `### 账号 ${item.index} (${item.domain})`,
       '',
-      `- 签到状态：${item.success ? (item.alreadyChecked ? '今日已签到' : '成功') : '失败'}`,
+      `- 签到状态：${getStatusLabel(item)}`,
       `- 签到结果：${item.message}`,
       `- 当前积分：${item.points}`,
       `- 积分变化：${item.pointsChange}`,
-      `- 剩余天数：${item.leftDays}`,
+      `- 剩余天数：${item.leftDays}`
     )
+
+    if (item.needsLocalCheckin) {
+      lines.push(
+        '- 处理建议：请在本地浏览器打开 https://glados.cloud/console/checkin 完成今日签到'
+      )
+    }
 
     if (item.detailError) {
       lines.push(`- 附加信息：${item.detailError}`)
@@ -515,6 +603,8 @@ function buildReport(results) {
     title,
     content: lines.join('\n'),
     successCount,
+    pendingLocalCount,
+    realFailCount,
     total,
     allSuccess,
   }
@@ -548,13 +638,13 @@ async function main() {
     try {
       const result = await runAccount(accounts[i], i + 1)
       results.push(result)
-
     } catch (error) {
       results.push({
         index: i + 1,
         domain: accounts[i].domain,
         success: false,
         alreadyChecked: false,
+        needsLocalCheckin: false,
         message: safeError(error),
         email: '未获取',
         points: '未获取',
@@ -572,7 +662,9 @@ async function main() {
   // Server酱通知
   const pushLevel = (
     process.env.PUSH_LEVEL || 'fail_only'
-  ).trim().toLowerCase()
+  )
+    .trim()
+    .toLowerCase()
 
   const shouldPush =
     pushLevel === 'all' ||
@@ -606,8 +698,16 @@ async function main() {
     )
   }
 
-  // 只有真正签到失败的账号才导致 Actions 失败
-  if (!report.allSuccess) {
+  const allowLocalPendingPass =
+    String(process.env.ALLOW_LOCAL_PENDING_PASS || '')
+      .trim()
+      .toLowerCase() === 'true'
+
+  // 若存在真正失败，必定报错退出；仅待本地补签时默认报红提醒，可通过变量关闭
+  if (
+    report.realFailCount > 0 ||
+    (report.pendingLocalCount > 0 && !allowLocalPendingPass)
+  ) {
     process.exitCode = 1
   }
 }
