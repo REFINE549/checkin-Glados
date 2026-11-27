@@ -1,15 +1,16 @@
-name: run
+name: checkin
 
 on:
   workflow_dispatch:
   push:
   schedule:
-    - cron: 10 16 * * *
+    # UTC 04:30 = 北京时间 12:30
+    - cron: '30 4 * * *'
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    
+
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -22,4 +23,7 @@ jobs:
           RAILGUN: ${{ secrets.RAILGUN }}
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           GLADOS_USER_AGENT: ${{ secrets.GLADOS_USER_AGENT }}
-          PUSH_LEVEL: ${{ vars.PUSH_LEVEL }}
+          RAILGUN_USER_AGENT: ${{ secrets.RAILGUN_USER_AGENT }}
+          # 优先读取仓库 Variables 中的 PUSH_LEVEL，未配置时默认 all（每天推送）
+          PUSH_LEVEL: ${{ vars.PUSH_LEVEL || 'all' }}
+          ALLOW_LOCAL_PENDING_PASS: ${{ vars.ALLOW_LOCAL_PENDING_PASS }}
