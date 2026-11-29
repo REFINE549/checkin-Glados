@@ -6,6 +6,7 @@ on:
   schedule:
     # UTC 04:30 = 北京时间 12:30
     - cron: '17 4 * * *'
+    - cron: '37 9 * * *'
 
 jobs:
   run:
